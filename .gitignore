@@ -1,0 +1,9 @@
+# regenerable heavy outputs (data, LeJEPA weights, per-cell results)
+pilot/cache/
+pilot/logs/
+# reference papers (on arXiv)
+*.pdf
+# python / jupyter
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
