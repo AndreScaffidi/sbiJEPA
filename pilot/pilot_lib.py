@@ -8,6 +8,8 @@ Contents
 3. LeJEPA (official SIGReg) with a small ViT, pretrained label-free
 4. Step 1: hybrid residual summary trained with the EPE loss (MDN), as in Makinen et al.
 5. Step 2: NPE (MAF, zuko) on fixed summaries; MI lower bound on a held-out test set
+6. One-stage ("e2e") hybrid: embedding net trained jointly with the flow, zero-initialised gate
+7. Conditional contrastive ("nce") hybrid: residual ratio exp(g) on the frozen base posterior, conditional InfoNCE
 """
 import math
 import copy
@@ -467,6 +469,257 @@ def mi_lower_bound(logq):
     """Barber-Agakov bound I(theta; s) >= E[log q(theta|s)] + h(theta), uniform prior, nats.
     Returns (estimate, standard error)."""
     return logq.mean() + LOG_PRIOR_VOL_UNIT, logq.std() / math.sqrt(len(logq))
+
+
+# ----------------------------------------------------------------------------
+# 6. One-stage ("e2e") hybrid: embedding net trained jointly with the inference flow
+# ----------------------------------------------------------------------------
+class E2EHybrid(nn.Module):
+    """Amortised NPE q(theta | [t, G s(x)]) with fixed summaries t and an embedding net s(x).
+
+    The gate G (d_s x d_s, no bias) is zero-initialised, so at step 0 the model is exactly the
+    base-only flow q(theta | t): the embedding can only enter if it lowers the loss."""
+
+    def __init__(self, flow, compressor, d_s):
+        super().__init__()
+        self.flow, self.comp = flow, compressor
+        self.norm = nn.BatchNorm1d(d_s, affine=False)  # unit-scale s, so the gate sees a usable signal
+        self.gate = nn.Linear(d_s, d_s, bias=False)
+        nn.init.zeros_(self.gate.weight)
+
+    def context(self, img, t):
+        return torch.cat([t, self.gate(self.norm(self.comp(img)))], dim=1)
+
+    def log_prob(self, img, t, theta):
+        return self.flow(self.context(img, t)).log_prob(theta)
+
+
+def train_e2e(X_tr, T_tr, th_tr, X_va, T_va, th_va, extra_dim, SimpleCNN, epochs=500, batch=None,
+              lr_flow=2e-4, lr_embed=3e-4, lr_gate=1e-2, lasso=0.0, patience=40, min_epochs=0, device="cuda", seed=0,
+              verbose=False):
+    """One-stage hybrid NPE (sbi-style embedding net + fixed summaries as extra context).
+
+    1. Base: MAF on [t, 0] (same flow settings as train_npe), i.e. q(theta | t).
+    2. Joint: add the CNN through the zero-initialised gate and train flow + CNN + gate on
+       -log q(theta | [t, G s(x)]) (+ lasso * ||G||_F, a group-lasso that can switch s off).
+    Model selection on validation NLL (averaged over the 4 rotations) includes the step-0 model,
+    so the returned model's validation NLL is never worse than the base flow's.
+    Inputs: torch tensors (X: images, T: standardised fixed summaries, th: unit-coordinate params).
+    Default batch = clip(n_train // 8, 32, 256): >= 8 steps per epoch, so the gate can open at small n.
+    Returns (model, info)."""
+    if batch is None:
+        batch = int(np.clip(len(X_tr) // 8, 32, 256))
+    S0 = lambda T: np.c_[T.numpy(), np.zeros((len(T), extra_dim))]
+    flow = train_npe(S0(T_tr), th_tr.numpy(), S0(T_va), th_va.numpy(), device=device, seed=seed)
+
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    model = E2EHybrid(flow, SimpleCNN(extra_dim), extra_dim).to(device)
+    opt = torch.optim.Adam([{"params": model.flow.parameters(), "lr": lr_flow},
+                            {"params": model.comp.parameters(), "lr": lr_embed},
+                            {"params": model.gate.parameters(), "lr": lr_gate}])
+    X_tr, T_tr, th_tr = X_tr.to(device), T_tr.to(device), th_tr.to(device)
+    X_va, T_va, th_va = X_va.to(device), T_va.to(device), th_va.to(device)
+
+    @torch.no_grad()
+    def val_nll():
+        model.eval()
+        return float(np.mean([sum(-model.log_prob(torch.rot90(X_va[i:i + 1024], k, dims=(2, 3)), T_va[i:i + 1024],
+                                                  th_va[i:i + 1024]).sum().item()
+                                  for i in range(0, len(X_va), 1024)) / len(X_va) for k in range(4)]))
+
+    base = val_nll()  # step 0: identical to the base flow
+    best, best_ep, best_state, wait, va_hist = base, 0, copy.deepcopy(model.state_dict()), 0, [base]
+    for ep in range(1, epochs + 1):
+        model.train()
+        perm = torch.randperm(len(X_tr), device=device)
+        for i in range(0, len(X_tr), batch):
+            j = perm[i:i + batch]
+            loss = -model.log_prob(rot_augment(X_tr[j]), T_tr[j], th_tr[j]).mean()
+            if lasso > 0:
+                loss = loss + lasso * model.gate.weight.norm()
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+        vl = val_nll()
+        va_hist.append(vl)
+        if vl < best - 1e-4:
+            best, best_ep, best_state, wait = vl, ep, copy.deepcopy(model.state_dict()), 0
+        else:
+            wait += 1
+            if wait >= patience and ep >= min_epochs:
+                break
+        if verbose and ep % 25 == 0:
+            print(f"    ep {ep:3d} val {vl:.3f} (base {base:.3f}) |G| {model.gate.weight.norm().item():.3f}")
+    model.load_state_dict(best_state)
+    return model.eval(), dict(val=va_hist, base=base, best=best, best_epoch=best_ep, epochs=len(va_hist) - 1,
+                              accepted=best_ep > 0, gate_norm=model.gate.weight.norm().item())
+
+
+@torch.no_grad()
+def e2e_context(model, X, T, device="cuda", batch=1024):
+    """Fixed flow context [t, G s(x)] for a trained E2EHybrid (numpy), to reuse npe_logprob / npe_sample."""
+    model.eval()
+    T = torch.as_tensor(T, dtype=torch.float32)
+    return torch.cat([model.context(X[i:i + batch].to(device), T[i:i + batch].to(device)).cpu()
+                      for i in range(0, len(X), batch)]).numpy()
+
+
+# ----------------------------------------------------------------------------
+# 7. Conditional contrastive ("nce") hybrid: residual ratio on top of the base posterior
+# ----------------------------------------------------------------------------
+class Critic(nn.Module):
+    """g(theta, t, s) -> scalar. Last layer zero-initialised, so g = 0 at step 0."""
+
+    def __init__(self, d_theta, d_t, d_s, hidden=128):
+        super().__init__()
+        self.net = nn.Sequential(nn.Linear(d_theta + d_t + d_s, hidden), nn.SiLU(),
+                                 nn.Linear(hidden, hidden), nn.SiLU(), nn.Linear(hidden, 1))
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, theta, t, s):
+        """theta (B, K, d) or (B, d); t (B, d_t); s (B, d_s) -> (B, K) or (B,)."""
+        squeeze = theta.dim() == 2
+        if squeeze:
+            theta = theta[:, None]
+        ctx = torch.cat([t, s], dim=1)[:, None].expand(-1, theta.shape[1], -1)
+        out = self.net(torch.cat([theta, ctx], dim=-1)).squeeze(-1)
+        return out[:, 0] if squeeze else out
+
+
+class NCEHybrid(nn.Module):
+    """q(theta | t, x) = q0(theta | t) exp(g(theta, t, s(x))) / Z(t, x), with q0 the frozen base posterior.
+
+    g is trained with conditional InfoNCE using negatives from q0(theta | t): this lower-bounds I(theta; s | t)
+    directly (exactly when q0 = p(theta | t)), and g = 0 at step 0 reproduces q0."""
+
+    def __init__(self, compressor, d_theta, d_t, d_s, hidden=128):
+        super().__init__()
+        self.comp = compressor
+        self.norm = nn.BatchNorm1d(d_s, affine=False)
+        self.critic = Critic(d_theta, d_t, d_s, hidden)
+
+    def summary(self, img):
+        return self.norm(self.comp(img))
+
+
+@torch.no_grad()
+def _flow_samples(flow, T, n, device, batch=512):
+    """(len(T), n, d) samples from flow(T), untruncated."""
+    T = torch.as_tensor(T, dtype=torch.float32, device=device)
+    return torch.cat([flow(T[i:i + batch]).sample((n,)).transpose(0, 1) for i in range(0, len(T), batch)])
+
+
+def train_nce(X_tr, T_tr, th_tr, X_va, T_va, th_va, extra_dim, SimpleCNN, epochs=500, batch=None, K=63,
+              n_bank=256, M_val=512, lr=3e-4, hidden=128, patience=40, min_epochs=100, device="cuda", seed=0,
+              verbose=False):
+    """Conditional contrastive hybrid.
+
+    1. Base posterior q0(theta | t): MAF on t (same settings as train_npe), then frozen.
+    2. Residual: CNN s(x) + critic g(theta, t, s), trained with conditional InfoNCE; for each example the
+       positive is the true theta and K negatives are drawn from q0(. | t) (a pre-sampled bank, q0 is frozen).
+    Model selection on validation NLL of the normalised posterior (log Z by importance sampling from q0, fixed
+    bank of M_val samples, averaged over the 4 rotations). Step 0 (g = 0) is a candidate, so the selected
+    model's validation NLL is never worse than q0's. Early stopping only after min_epochs.
+    Returns (model, q0, info)."""
+    q0 = train_npe(T_tr.numpy(), th_tr.numpy(), T_va.numpy(), th_va.numpy(), device=device, seed=seed)
+    for p in q0.parameters():
+        p.requires_grad_(False)
+    if batch is None:
+        batch = int(np.clip(len(X_tr) // 8, 32, 256))
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    model = NCEHybrid(SimpleCNN(extra_dim), th_tr.shape[1], T_tr.shape[1], extra_dim, hidden).to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=lr)
+    X_tr, T_tr, th_tr = X_tr.to(device), T_tr.to(device), th_tr.to(device)
+    X_va, T_va, th_va = X_va.to(device), T_va.to(device), th_va.to(device)
+    bank_tr = _flow_samples(q0, T_tr, n_bank, device)          # (N_tr, n_bank, d)
+    bank_va = _flow_samples(q0, T_va, M_val, device)           # (N_va, M_val, d)
+    with torch.no_grad():
+        logq0_va = q0(T_va).log_prob(th_va)
+
+    @torch.no_grad()
+    def val_nll():
+        model.eval()
+        out = []
+        for k in range(4):
+            tot = 0.0
+            for i in range(0, len(X_va), 256):
+                sl = slice(i, i + 256)
+                s = model.summary(torch.rot90(X_va[sl], k, dims=(2, 3)))
+                g_pos = model.critic(th_va[sl], T_va[sl], s)
+                log_z = torch.logsumexp(model.critic(bank_va[sl], T_va[sl], s), 1) - math.log(M_val)
+                tot += -(logq0_va[sl] + g_pos - log_z).sum().item()
+            out.append(tot / len(X_va))
+        return float(np.mean(out))
+
+    base = val_nll()  # g = 0: identical to q0
+    best, best_ep, best_state, wait, va_hist, tr_hist = base, 0, copy.deepcopy(model.state_dict()), 0, [base], []
+    for ep in range(1, epochs + 1):
+        model.train()
+        perm = torch.randperm(len(X_tr), device=device)
+        tot = 0.0
+        for i in range(0, len(X_tr), batch):
+            j = perm[i:i + batch]
+            neg = bank_tr[j[:, None], torch.randint(n_bank, (len(j), K), device=device)]   # (B, K, d)
+            s = model.summary(rot_augment(X_tr[j]))
+            g_pos = model.critic(th_tr[j], T_tr[j], s)
+            g_all = torch.cat([g_pos[:, None], model.critic(neg, T_tr[j], s)], dim=1)
+            loss = -(g_pos - torch.logsumexp(g_all, 1)).mean() - math.log(K + 1)   # = -(InfoNCE bound)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            tot += loss.item() * len(j)
+        tr_hist.append(-tot / len(X_tr))   # training conditional-MI bound (nats)
+        vl = val_nll()
+        va_hist.append(vl)
+        if vl < best - 1e-4:
+            best, best_ep, best_state, wait = vl, ep, copy.deepcopy(model.state_dict()), 0
+        else:
+            wait += 1
+            if wait >= patience and ep >= min_epochs:
+                break
+        if verbose and ep % 25 == 0:
+            print(f"    ep {ep:3d} train CMI bound {tr_hist[-1]:.3f}  val NLL {vl:.3f} (base {base:.3f})")
+    model.load_state_dict(best_state)
+    return model.eval(), q0, dict(val=va_hist, train_cmi=tr_hist, base=base, best=best, best_epoch=best_ep,
+                                  epochs=len(va_hist) - 1, accepted=best_ep > 0)
+
+
+@torch.no_grad()
+def nce_eval(model, q0, X, T, th, M=4096, K_test=1023, n_post=300, device="cuda", batch=64, seed=0):
+    """Evaluate an NCEHybrid on held-out data.
+
+    Returns dict with
+      logq    : log q(theta | t, x) per example (log Z by importance sampling with M draws from q0);
+      cmi     : per-example conditional InfoNCE terms with K_test negatives from q0 (mean = direct lower bound
+                on I(theta; s | t), valid when q0 = p(theta | t); capped at log(K_test + 1));
+      samples : (N, n_post, d) posterior samples by sampling-importance-resampling from q0, restricted to the
+                prior box (as npe_sample truncates);
+      ess     : effective sample size of the in-box importance weights."""
+    model.eval()
+    g_ = torch.Generator(device=device).manual_seed(seed)
+    T = torch.as_tensor(T, dtype=torch.float32)
+    th = torch.as_tensor(th, dtype=torch.float32)
+    logq, cmi, smp, ess = [], [], [], []
+    for i in range(0, len(X), batch):
+        x, t, y = X[i:i + batch].to(device), T[i:i + batch].to(device), th[i:i + batch].to(device)
+        s = model.summary(x)
+        prop = _flow_samples(q0, t, M, device)                       # (b, M, d)
+        g_prop = model.critic(prop, t, s)                            # (b, M)
+        g_pos = model.critic(y, t, s)
+        log_z = torch.logsumexp(g_prop, 1) - math.log(M)
+        logq.append((q0(t).log_prob(y) + g_pos - log_z).cpu())
+        g_all = torch.cat([g_pos[:, None], g_prop[:, :K_test]], 1)
+        cmi.append((math.log(K_test + 1) + g_pos - torch.logsumexp(g_all, 1)).cpu())
+        inbox = (prop.abs() <= 1).all(-1)
+        w = torch.where(inbox, g_prop, torch.full_like(g_prop, -float("inf"))).softmax(1)
+        ess.append((1.0 / (w ** 2).sum(1)).cpu())
+        idx = torch.multinomial(w, n_post, replacement=True, generator=g_)
+        smp.append(torch.gather(prop, 1, idx[..., None].expand(-1, -1, prop.shape[-1])).cpu())
+    return dict(logq=torch.cat(logq).numpy(), cmi=torch.cat(cmi).numpy(), samples=torch.cat(smp).numpy(),
+                ess=torch.cat(ess).numpy())
 
 
 def coverage_curve(samples, truth, levels=np.linspace(0.01, 0.99, 50)):
